@@ -1,0 +1,413 @@
+"""Python parser using tree-sitter."""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import tree_sitter_python as tspython
+from tree_sitter import Language, Parser
+
+from arcade_agent.parsers.base import LanguageParser, register_parser
+from arcade_agent.parsers.graph import DependencyGraph, Edge, Entity
+
+PYTHON_LANGUAGE = Language(tspython.language())
+
+# Only these syntax nodes expose annotation fields in tree-sitter-python.
+# Keeping this table explicit avoids two child_by_field_name() calls for every
+# child in every declaration subtree. On large Python repositories that was
+# millions of redundant C-extension round trips in the cold parse path.
+_ANNOTATION_FIELDS: dict[str, tuple[str, ...]] = {
+    "assignment": ("type",),
+    "function_definition": ("return_type",),
+    "typed_default_parameter": ("type",),
+    "typed_parameter": ("type",),
+}
+
+
+def _get_text(node) -> str:
+    if node is None:
+        return ""
+    return node.text.decode()
+
+
+def _collect_nodes(node, type_name: str) -> list:
+    """Recursively collect all descendant nodes of a given type."""
+    results = []
+    if node.type == type_name:
+        results.append(node)
+    for child in node.children:
+        results.extend(_collect_nodes(child, type_name))
+    return results
+
+
+def _extract_module_name(file_path: Path, root: Path) -> str:
+    """Convert a file path to a Python module name."""
+    rel = file_path.relative_to(root)
+    parts = list(rel.parts)
+    # Remove .py extension from last part
+    if parts[-1].endswith(".py"):
+        parts[-1] = parts[-1][:-3]
+    # Remove __init__ from the end
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _extract_imports(root_node) -> list[dict]:
+    """Extract import statements from a Python file.
+
+    Returns list of dicts with 'module' and 'names' keys.
+    """
+    imports = []
+
+    for child in root_node.children:
+        if child.type == "import_statement":
+            # import foo, import foo.bar
+            for sub in child.children:
+                if sub.type == "dotted_name":
+                    imports.append({"module": _get_text(sub), "names": []})
+
+        elif child.type == "import_from_statement":
+            # from foo import bar, baz
+            module = ""
+            names = []
+            for sub in child.children:
+                if sub.type == "dotted_name" and not module:
+                    module = _get_text(sub)
+                elif sub.type == "dotted_name":
+                    names.append(_get_text(sub))
+                elif sub.type == "import_prefix":
+                    # relative imports like "from . import"
+                    module = _get_text(sub)
+            imports.append({"module": module, "names": names})
+
+    return imports
+
+
+def _unwrap_decorated(node):
+    """Unwrap a decorated_definition to get the inner class/function node."""
+    if node.type == "decorated_definition":
+        for child in node.children:
+            if child.type in ("class_definition", "function_definition"):
+                return child
+    return node
+
+
+def _extract_classes(root_node) -> list[dict]:
+    """Extract class definitions with bases (including decorated classes)."""
+    classes = []
+    for node in root_node.children:
+        actual = _unwrap_decorated(node)
+        if actual.type != "class_definition":
+            continue
+        name_node = actual.child_by_field_name("name")
+        if not name_node:
+            continue
+
+        bases = []
+        superclass = None
+        # Find argument_list (bases)
+        for child in actual.children:
+            if child.type == "argument_list":
+                for arg in child.children:
+                    if arg.type == "identifier":
+                        bases.append(_get_text(arg))
+                    elif arg.type == "attribute":
+                        bases.append(_get_text(arg))
+
+        if bases:
+            superclass = bases[0]
+
+        # Use the outer node (with decorators) so _extract_referenced_names
+        # captures decorator arguments too.
+        classes.append({
+            "name": _get_text(name_node),
+            "kind": "class",
+            "superclass": superclass,
+            "interfaces": bases[1:] if len(bases) > 1 else [],
+            "node": node,
+        })
+    return classes
+
+
+def _extract_functions(root_node) -> list[dict]:
+    """Extract top-level function definitions (including decorated functions)."""
+    functions = []
+    for node in root_node.children:
+        actual = _unwrap_decorated(node)
+        if actual.type != "function_definition":
+            continue
+        name_node = actual.child_by_field_name("name")
+        if name_node:
+            # Use the outer node (with decorators) so _extract_referenced_names
+            # captures decorator arguments too.
+            functions.append({
+                "name": _get_text(name_node),
+                "kind": "function",
+                "superclass": None,
+                "interfaces": [],
+                "node": node,
+            })
+    return functions
+
+
+def _extract_methods(classes: list[dict], module_name: str) -> list[dict]:
+    """Extract methods declared directly inside classes."""
+    methods = []
+    for cls in classes:
+        actual = _unwrap_decorated(cls["node"])
+        body = actual.child_by_field_name("body")
+        if body is None:
+            continue
+
+        owner_name = cls["name"]
+        owner_fqn = f"{module_name}.{owner_name}" if module_name else owner_name
+        for node in body.children:
+            actual_method = _unwrap_decorated(node)
+            if actual_method.type != "function_definition":
+                continue
+
+            name_node = actual_method.child_by_field_name("name")
+            if not name_node:
+                continue
+
+            methods.append({
+                "name": _get_text(name_node),
+                "kind": "method",
+                "superclass": None,
+                "interfaces": [],
+                "node": node,
+                "owner_fqn": owner_fqn,
+            })
+
+    return methods
+
+
+def _extract_referenced_names(node) -> set[str]:
+    """Collect identifier and attribute names *used at runtime* within a node.
+
+    Walks the full AST subtree but skips type annotations (parameter types,
+    return types) because they are not runtime dependencies. This ensures that
+    edges reflect actual usage, not just structural typing.
+    """
+    names: set[str] = set()
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n.type == "identifier":
+            names.add(_get_text(n))
+        elif n.type == "attribute":
+            names.add(_get_text(n))
+            for child in n.children:
+                if child.type == "identifier":
+                    names.add(_get_text(child))
+                    break
+        elif n.type == "decorator":
+            for child in n.children:
+                if child.type in ("identifier", "attribute", "call"):
+                    stack.append(child)
+            continue
+
+        annotation_fields = _ANNOTATION_FIELDS.get(n.type)
+        annotation_nodes = (
+            {n.child_by_field_name(field) for field in annotation_fields}
+            if annotation_fields
+            else ()
+        )
+        for child in n.children:
+            # Skip type annotation subtrees — they are not runtime deps
+            if child in annotation_nodes:
+                continue
+            stack.append(child)
+    return names
+
+def _should_skip_module_entity(py_file: Path, declarations: list[dict]) -> bool:
+    """Ignore package marker modules that do not declare any symbols.
+
+    Many Python ``__init__.py`` files only serve packaging or re-export duties.
+    Treating them as architectural entities adds singleton components and noisy
+    edges without representing a meaningful implementation unit.
+    """
+    return py_file.name == "__init__.py" and not declarations
+
+
+@dataclass
+class FileFacts:
+    """Pass-1 extraction for a single file — purely local, so it can be cached by
+    file content (see arcade_agent.incremental). Edges are NOT here; they're
+    computed in the global link pass, so they can never go stale."""
+
+    rel_path: str
+    package: str
+    entities: dict[str, Entity] = field(default_factory=dict)   # fqn -> Entity (this file)
+    file_imports: list[dict] = field(default_factory=list)      # shared by entities in the file
+    refs: dict[str, set[str]] = field(default_factory=dict)     # fqn -> referenced names
+
+
+_PARSER: Parser | None = None
+
+
+def _parser() -> Parser:
+    global _PARSER
+    if _PARSER is None:
+        _PARSER = Parser(PYTHON_LANGUAGE)
+    return _PARSER
+
+
+def extract_file(py_file: Path, root: Path) -> FileFacts | None:
+    """Pass 1: extract entities + imports + referenced names from ONE file.
+
+    Depends only on (this file's content, its path relative to root) — no other
+    file — which is exactly what makes it safe to cache per content hash.
+    Returns None for files that contribute no entity (e.g. empty __init__.py).
+    """
+    try:
+        source = py_file.read_bytes()
+        tree = _parser().parse(source)
+    except Exception:
+        return None
+
+    root_node = tree.root_node
+    module_name = _extract_module_name(py_file, root)
+    package = ".".join(module_name.split(".")[:-1]) if "." in module_name else ""
+    rel_path = str(py_file.relative_to(root))
+    file_imports = _extract_imports(root_node)
+
+    classes = _extract_classes(root_node)
+    functions = _extract_functions(root_node)
+    methods = _extract_methods(classes, module_name)
+    all_decls = classes + methods + functions
+
+    if _should_skip_module_entity(py_file, all_decls):
+        return None
+
+    entities: dict[str, Entity] = {}
+    refs_map: dict[str, set[str]] = {}
+
+    if not all_decls:
+        fqn = module_name
+        entities[fqn] = Entity(
+            fqn=fqn, name=module_name.split(".")[-1], package=package,
+            file_path=rel_path, kind="module", language="python",
+            imports=[imp["module"] for imp in file_imports],
+        )
+        refs_map[fqn] = _extract_referenced_names(root_node)
+    else:
+        for decl in all_decls:
+            owner_fqn = decl.get("owner_fqn")
+            if owner_fqn:
+                fqn = f"{owner_fqn}.{decl['name']}"
+            else:
+                fqn = f"{module_name}.{decl['name']}" if module_name else decl["name"]
+            refs = _extract_referenced_names(decl["node"]) if decl.get("node") else set()
+            entities[fqn] = Entity(
+                fqn=fqn, name=decl["name"], package=package, file_path=rel_path,
+                kind=decl["kind"], language="python",
+                imports=[imp["module"] for imp in file_imports],
+                superclass=decl.get("superclass"), interfaces=decl.get("interfaces", []),
+                properties={"owner": owner_fqn} if owner_fqn else {},
+            )
+            refs_map[fqn] = refs
+
+    return FileFacts(rel_path=rel_path, package=package, entities=entities,
+                     file_imports=file_imports, refs=refs_map)
+
+
+def link(facts: list[FileFacts]) -> DependencyGraph:
+    """Pass 2: build the dependency graph from per-file facts.
+
+    Always run in full over the current fact set — cheap (dict lookups) and the
+    single source of edge truth, so edges are always consistent with the current
+    entities and can never be a stale cache entry.
+    """
+    entities: dict[str, Entity] = {}
+    packages: dict[str, list[str]] = {}
+    module_imports: dict[str, list[dict]] = {}
+    entity_refs: dict[str, set[str]] = {}
+
+    for ff in facts:
+        for fqn, ent in ff.entities.items():
+            entities[fqn] = ent
+            packages.setdefault(ff.package, []).append(fqn)
+            module_imports[fqn] = ff.file_imports
+            entity_refs[fqn] = ff.refs.get(fqn, set())
+
+    fqn_index: dict[str, str] = {}
+    for entity in entities.values():
+        fqn_index[entity.name] = entity.fqn
+
+    edges: list[Edge] = []
+    for fqn, entity in entities.items():
+        refs = entity_refs.get(fqn, set())
+        for imp_info in module_imports.get(fqn, []):
+            module = imp_info["module"]
+            names = imp_info["names"]
+            if names:
+                for name in names:
+                    if refs and name not in refs:
+                        continue
+                    target = f"{module}.{name}"
+                    if target in entities:
+                        edges.append(Edge(source=fqn, target=target, relation="import"))
+                    elif name in fqn_index:
+                        edges.append(Edge(source=fqn, target=fqn_index[name], relation="import"))
+            else:
+                if refs and module.split(".")[-1] not in refs:
+                    continue
+                if module in entities:
+                    edges.append(Edge(source=fqn, target=module, relation="import"))
+        if entity.superclass and entity.superclass in fqn_index:
+            edges.append(Edge(source=fqn, target=fqn_index[entity.superclass], relation="extends"))
+
+    seen: set[tuple[str, str, str]] = set()
+    unique_edges: list[Edge] = []
+    for edge in edges:
+        key = (edge.source, edge.target, edge.relation)
+        if key not in seen:
+            seen.add(key)
+            unique_edges.append(edge)
+
+    return DependencyGraph(entities=entities, edges=unique_edges, packages=packages)
+
+
+@register_parser
+class PythonParser(LanguageParser):
+    """Python source code parser using tree-sitter."""
+
+    @property
+    def language(self) -> str:
+        return "python"
+
+    @property
+    def file_extensions(self) -> list[str]:
+        return [".py"]
+
+    def parse(self, files: list[Path], root: Path) -> DependencyGraph:
+        """Parse Python source files and extract a dependency graph.
+
+        Pass 1 (extract_file) runs per file; Pass 2 (link) builds the graph.
+        Behaviour is identical to the previous single-method implementation.
+
+        Args:
+            files: List of .py file paths.
+            root: Root directory of the project.
+
+        Returns:
+            DependencyGraph with entities, edges, and package info.
+        """
+        facts = [ff for ff in (extract_file(f, root) for f in files) if ff is not None]
+        return link(facts)
+
+    def parse_incremental(self, files: list[Path], root: Path, cache) -> DependencyGraph:
+        """Incremental parse: re-run Pass 1 only for files whose content changed
+        (the rest reuse the cache); Pass 2 always runs in full.
+
+        Produces a graph identical to parse() — the cache only short-circuits the
+        per-file extraction, never the linking. `cache` is an
+        arcade_agent.incremental.ExtractCache.
+        """
+        facts = []
+        for f in files:
+            ff = cache.get_or_extract(f, root, extract_file)
+            if ff is not None:
+                facts.append(ff)
+        return link(facts)
